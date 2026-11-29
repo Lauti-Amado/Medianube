@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { esAjusteRecomendado, margen, margenPromedio, normalizarResultadoPrecios, type SugerenciaPrecio } from "./precios";
+import {
+  esAjusteRecomendado,
+  fusionarConCatalogo,
+  margen,
+  margenPromedio,
+  normalizarCatalogo,
+  normalizarResultadoPrecios,
+  type SugerenciaPrecio,
+} from "./precios";
 
 /** Sugerencia normalizada a partir de los campos que importan en cada caso. */
 const sugerencia = (campos: Record<string, unknown>): SugerenciaPrecio =>
@@ -71,6 +79,40 @@ describe("esAjusteRecomendado", () => {
 
   it("recomienda revisar si el precio está por debajo del costo", () => {
     assert.equal(esAjusteRecomendado(sugerencia({ precioActual: 30, costoActual: 40, variacionPrecio: 1 })), true);
+  });
+
+  it("no recomienda revisar un producto sin costo", () => {
+    assert.equal(esAjusteRecomendado(sugerencia({ precioActual: 30, costoActual: 40, variacionPrecio: 5, incompleto: true })), false);
+  });
+});
+
+describe("fusionarConCatalogo", () => {
+  it("agrega al listado los productos del catálogo que no tienen sugerencia", () => {
+    const filas = fusionarConCatalogo(
+      [sugerencia({ productoID: "pan", nombre: "Pan", precioActual: 1000, costoActual: 400 })],
+      [
+        { productoID: "pan", nombre: "Pan", precioActual: 1000, unidadProducto: "kg" },
+        { productoID: "alfajor-maicena", nombre: "Alfajor de maicena", precioActual: 650, unidadProducto: "porción" },
+      ]
+    );
+    assert.equal(filas.length, 2);
+    assert.equal(filas[0]!.productoID, "pan");
+    assert.equal(filas[0]!.incompleto, undefined);
+    assert.equal(filas[1]!.productoID, "alfajor-maicena");
+    assert.equal(filas[1]!.incompleto, true);
+    assert.equal(filas[1]!.precioActual, 650);
+  });
+});
+
+describe("normalizarCatalogo", () => {
+  it("lee { productos: [...] } y descarta ids vacíos", () => {
+    const productos = normalizarCatalogo({
+      productos: [
+        { productoID: "pan", nombre: "Pan", precioActual: 1000, unidadProducto: "kg" },
+        { productoID: "" },
+      ],
+    });
+    assert.deepEqual(productos, [{ productoID: "pan", nombre: "Pan", precioActual: 1000, unidadProducto: "kg" }]);
   });
 });
 

@@ -69,6 +69,9 @@ export interface SugerenciaPrecio {
   /** El precio ya se aplicó desde esta sugerencia (estadoAplicacion === "aplicada"). */
   aplicada: boolean;
 
+  /** Está en el catálogo pero no hay costo/sugerencia: la fila muestra "—" en esos campos. */
+  incompleto?: boolean;
+
   // Compatibilidad temporal con la pantalla anterior.
   categoria: string | null;
   costoNuevo: number | null;
@@ -83,6 +86,7 @@ export interface SugerenciaPrecio {
 export interface ProductoSinCosto {
   productoID: string;
   motivo: string;
+  nombre?: string;
 }
 
 export type MotivoDegradacion =
@@ -224,6 +228,174 @@ export { obtenerTokenAuth };
 
 // ── Configuración del endpoint ────────────────────────────────────────────────
 
+export const PRODUCTOS_URL = apiUrl("/productos");
+
+export const UNIDADES_PRODUCTO = ["kg", "vaso", "litro", "porción"] as const;
+export type UnidadProducto = (typeof UNIDADES_PRODUCTO)[number];
+
+export const UNIDADES_INGREDIENTE = ["kg", "g", "l", "ml", "unidad"] as const;
+export type UnidadIngrediente = (typeof UNIDADES_INGREDIENTE)[number];
+
+export interface IngredienteReceta {
+  nombre: string;
+  cantidad: number;
+  unidad: UnidadIngrediente;
+}
+
+export interface ProductoNuevo {
+  nombre: string;
+  precioActual: number;
+  unidadProducto: UnidadProducto;
+  ingredientes?: IngredienteReceta[];
+}
+
+export interface ProductoCatalogo {
+  productoID: string;
+  nombre: string;
+  precioActual: number;
+  unidadProducto: string;
+}
+
+/** "Tarta de ricota" → "tarta-de-ricota". */
+export function idDesdeNombre(nombre: string): string {
+  return nombre
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/** POST /productos: guarda una fila en la tabla Producto. */
+export async function guardarProducto(producto: ProductoNuevo): Promise<{ productoID: string }> {
+  const productoID = idDesdeNombre(producto.nombre);
+  if (!productoID) throw new Error("El nombre no puede estar vacío.");
+  const response = await fetch(PRODUCTOS_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      productoID,
+      nombre: producto.nombre.trim(),
+      precioActual: producto.precioActual,
+      unidadProducto: producto.unidadProducto,
+      ingredientes: producto.ingredientes ?? [],
+    }),
+  });
+  if (!response.ok) {
+    const body = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(typeof body?.error === "string" ? body.error : "No se pudo guardar el producto.");
+  }
+  return { productoID };
+}
+
+function productoDesdeCrudo(entrada: unknown): ProductoCatalogo | null {
+  const raw = typeof entrada === "string" ? { productoID: entrada } : aCrudo(entrada);
+  const productoID = String(raw.productoID ?? "").trim();
+  if (!productoID) return null;
+  return {
+    productoID,
+    nombre: String(raw.nombre ?? "").trim() || productoID.replace(/[-_]+/g, " "),
+    precioActual: obtenerNumero(raw.precioActual),
+    unidadProducto: String(raw.unidadProducto ?? "").trim(),
+  };
+}
+
+export function normalizarCatalogo(raw: unknown): ProductoCatalogo[] {
+  const lista = Array.isArray(raw)
+    ? raw
+    : Array.isArray(aCrudo(raw).productos)
+      ? (aCrudo(raw).productos as unknown[])
+      : [];
+  const vistos = new Set<string>();
+  const productos: ProductoCatalogo[] = [];
+  for (const entrada of lista) {
+    const producto = productoDesdeCrudo(entrada);
+    if (!producto || vistos.has(producto.productoID)) continue;
+    vistos.add(producto.productoID);
+    productos.push(producto);
+  }
+  return productos;
+}
+
+/** GET /productos: catálogo en la tabla Producto. Si la ruta no existe, lista vacía. */
+export async function listarProductos(): Promise<ProductoCatalogo[]> {
+  try {
+    const response = await fetch(PRODUCTOS_URL);
+    if (!response.ok) return [];
+    return normalizarCatalogo(await response.json().catch(() => null));
+  } catch {
+    return [];
+  }
+}
+
+export function productoAFilaIncompleta(
+  producto: ProductoCatalogo,
+  motivo?: string
+): SugerenciaPrecio {
+  const razonamiento = motivo || "Todavía no hay un costo calculado para este producto.";
+  return {
+    productoID: producto.productoID,
+    nombre: producto.nombre,
+    unidadProducto: producto.unidadProducto,
+    precioActual: producto.precioActual,
+    costoActual: 0,
+    costoAnterior: null,
+    variacionCosto: null,
+    precioSugerido: 0,
+    variacionPrecio: 0,
+    margenResultante: 0,
+    razonamiento,
+    confianza: "baja",
+    superaTopeSuba: false,
+    aplicada: false,
+    incompleto: true,
+    categoria: null,
+    costoNuevo: null,
+    variacionPct: 0,
+    estado: "estable",
+    justificacion: razonamiento,
+    insumosAfectados: [],
+    ajustadoPorReglas: false,
+    origen: "reglas",
+  };
+}
+
+/** Completa las sugerencias con el catálogo: lo que no tiene costo queda como fila incompleta. */
+export function fusionarConCatalogo(
+  sugerencias: SugerenciaPrecio[],
+  catalogo: ProductoCatalogo[],
+  sinCosto: ProductoSinCosto[] = []
+): SugerenciaPrecio[] {
+  const ids = new Set(sugerencias.map((s) => s.productoID));
+  const motivoPorId = new Map(sinCosto.map((p) => [p.productoID, p.motivo]));
+  const extra: SugerenciaPrecio[] = [];
+
+  for (const producto of catalogo) {
+    if (!producto.productoID || ids.has(producto.productoID)) continue;
+    extra.push(productoAFilaIncompleta(producto, motivoPorId.get(producto.productoID)));
+    ids.add(producto.productoID);
+  }
+
+  for (const producto of sinCosto) {
+    if (!producto.productoID || ids.has(producto.productoID)) continue;
+    extra.push(
+      productoAFilaIncompleta(
+        {
+          productoID: producto.productoID,
+          nombre: producto.nombre?.trim() || producto.productoID.replace(/[-_]+/g, " "),
+          precioActual: 0,
+          unidadProducto: "",
+        },
+        producto.motivo
+      )
+    );
+  }
+
+  extra.sort((a, b) => a.nombre.localeCompare(b.nombre, "es"));
+  return [...sugerencias, ...extra];
+}
+
 // La base sale de lib/api.ts (NEXT_PUBLIC_API_URL o la API de desarrollo).
 function obtenerEndpointPrecios(): string {
   return apiUrl("/precios/sugerir");
@@ -313,6 +485,7 @@ function normalizarSugerencia(entrada: unknown, origenRespuesta: "llm" | "reglas
     confianza: obtenerConfianza(raw.confianza),
     superaTopeSuba: Boolean(raw.superaTopeSuba),
     aplicada: raw.estadoAplicacion === "aplicada",
+    incompleto: raw.incompleto === true ? true : undefined,
 
     // Compatibilidad con la versión anterior de precios.tsx.
     categoria: null,
@@ -336,9 +509,11 @@ function normalizarProductoSinCosto(entrada: unknown): ProductoSinCosto {
   }
 
   const raw = aCrudo(entrada);
+  const nombre = String(raw.nombre ?? "").trim();
   return {
     productoID: String(raw.productoID ?? ""),
     motivo: String(raw.motivo ?? "No se pudo calcular el costo."),
+    ...(nombre ? { nombre } : {}),
   };
 }
 
@@ -490,12 +665,14 @@ export function margen(precio: number, costo: number): number | null {
 }
 
 export function esAjusteRecomendado(item: SugerenciaPrecio): boolean {
+  if (item.incompleto) return false;
   return Math.abs(item.variacionPrecio) >= 2 || item.superaTopeSuba || item.precioActual < item.costoActual;
 }
 
 /** Promedio de márgenes: el resultante para lo aplicado y el actual para el resto. `null` sin datos. */
 export function margenPromedio(sugerencias: SugerenciaPrecio[], aplicados: ReadonlySet<string>): number | null {
   const margenes = sugerencias
+    .filter((i) => !i.incompleto)
     .map((i) => (aplicados.has(i.productoID) ? i.margenResultante : margen(i.precioActual, i.costoActual)))
     .filter((m): m is number => m != null);
   return margenes.length > 0 ? margenes.reduce((a, b) => a + b, 0) / margenes.length : null;

@@ -7,9 +7,12 @@ import {
   obtenerUltimaSugerencia,
   aplicarPrecioIndividual,
   esAjusteRecomendado,
+  fusionarConCatalogo,
+  listarProductos,
   margen,
   margenPromedio as calcularMargenPromedio,
   MARGEN_OBJETIVO_PCT,
+  type ProductoCatalogo,
   type ResultadoPrecios,
   type SugerenciaPrecio,
 } from "../../lib/precios";
@@ -24,6 +27,7 @@ import KpiCard from "../../src/src/components/ui/KpiCard";
 import Segmented from "../../src/src/components/ui/Segmented";
 import { SkeletonRows } from "../../src/src/components/ui/Skeleton";
 import { useToast } from "../../src/src/components/ui/Toast";
+import FormularioProducto from "./FormularioProducto";
 
 type Filtro = "todos" | "revisar" | "estables";
 
@@ -74,17 +78,13 @@ function formatActualizado(fecha: string): string {
   return `actualizado ${dia}, ${hora}`;
 }
 
-/** "te-con-leche" → "te con leche": de los productos sin costo solo llega el identificador. */
-function nombreDesdeId(id: string): string {
-  return id.replace(/[-_]+/g, " ");
-}
-
 // ── Página ───────────────────────────────────────────────────────────────────
 
 export default function PreciosPage() {
   const toast = useToast();
 
   const [resultado, setResultado] = useState<ResultadoPrecios | null>(null);
+  const [catalogo, setCatalogo] = useState<ProductoCatalogo[]>([]);
   const [loading, setLoading] = useState(true);
   const [recalculando, setRecalculando] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -95,6 +95,7 @@ export default function PreciosPage() {
   const [filtro, setFiltro] = useState<Filtro>("todos");
   const [abierto, setAbierto] = useState<string | null>(null); // fila con "por qué" desplegado
   const [porConfirmar, setPorConfirmar] = useState<SugerenciaPrecio[] | null>(null);
+  const [modalProducto, setModalProducto] = useState(false);
 
   // Precios aplicados en esta visita. Se marcan apenas se confirma; el envío real
   // espera a que pase la ventana de "deshacer".
@@ -111,14 +112,21 @@ export default function PreciosPage() {
     if (accion === "recalcular") setRecalculando(true);
     setError(null);
     try {
-      const r = accion === "recalcular" ? await sugerirPreciosConIA() : await obtenerUltimaSugerencia();
+      const [sug, cat] = await Promise.allSettled([
+        accion === "recalcular" ? sugerirPreciosConIA() : obtenerUltimaSugerencia(),
+        listarProductos(),
+      ]);
+      if (cat.status === "fulfilled") setCatalogo(cat.value);
+      if (sug.status === "rejected") {
+        setFallo(accion);
+        setError(sug.reason instanceof Error ? sug.reason.message : "No pudimos conectar con el servicio de precios.");
+        return;
+      }
+      const r = sug.value;
       setResultado(r);
       // Lo que ya se aplicó desde esta sugerencia arranca marcado como aplicado
       setAplicados(new Set(r.sugerencias.filter((s) => s.aplicada).map((s) => s.productoID)));
       setAbierto(null);
-    } catch (err: unknown) {
-      setFallo(accion);
-      setError(err instanceof Error ? err.message : "No pudimos conectar con el servicio de precios.");
     } finally {
       setLoading(false);
       setRecalculando(false);
@@ -215,16 +223,17 @@ export default function PreciosPage() {
 
   // ── Datos derivados ────────────────────────────────────────────────────────
 
-  const sugerencias = useMemo(() => resultado?.sugerencias ?? [], [resultado]);
-  const productosSinCosto = resultado?.productosSinCosto ?? [];
-
+  const sugerencias = useMemo(
+    () => fusionarConCatalogo(resultado?.sugerencias ?? [], catalogo, resultado?.productosSinCosto ?? []),
+    [resultado, catalogo]
+  );
   const requiereRevision = useCallback(
     (item: SugerenciaPrecio) => esAjusteRecomendado(item) && !aplicados.has(item.productoID),
     [aplicados]
   );
 
   const aRevisar = useMemo(() => sugerencias.filter(requiereRevision), [sugerencias, requiereRevision]);
-  const totalEstables = sugerencias.length - aRevisar.length;
+  const totalEstables = sugerencias.filter((s) => !requiereRevision(s) && !s.incompleto).length;
 
   const margenPromedio = useMemo(() => calcularMargenPromedio(sugerencias, aplicados), [sugerencias, aplicados]);
 
@@ -237,23 +246,26 @@ export default function PreciosPage() {
     return sugerencias.filter((item) => {
       const revisar = requiereRevision(item);
       if (filtro === "revisar" && !revisar) return false;
-      if (filtro === "estables" && revisar) return false;
+      if (filtro === "estables" && (revisar || item.incompleto)) return false;
       return !query || item.nombre.toLowerCase().includes(query);
     });
   }, [sugerencias, filtro, busqueda, requiereRevision]);
 
   const visiblesRevisar = visibles.filter(requiereRevision);
-  const visiblesEstables = visibles.filter((i) => !requiereRevision(i));
+  const visiblesEstables = visibles.filter((i) => !requiereRevision(i) && !i.incompleto);
+  const visiblesSinCosto = visibles.filter((i) => i.incompleto);
   const hayResultados = !loading && sugerencias.length > 0;
+  const haySugerencias = !loading && sugerencias.some((s) => !s.incompleto);
 
   // ── Filas ──────────────────────────────────────────────────────────────────
 
   function fila(item: SugerenciaPrecio, primera: boolean) {
-    const revisar = requiereRevision(item);
+    const incompleto = Boolean(item.incompleto);
+    const revisar = !incompleto && requiereRevision(item);
     const aplicado = aplicados.has(item.productoID);
     const expandido = abierto === item.productoID;
     const precioVigente = aplicado ? item.precioSugerido : item.precioActual;
-    const margenVigente = aplicado ? item.margenResultante : margen(item.precioActual, item.costoActual);
+    const margenVigente = incompleto ? null : aplicado ? item.margenResultante : margen(item.precioActual, item.costoActual);
     const fondo = revisar ? "var(--color-surface-flag)" : undefined;
     const detalleId = `porque-${item.productoID}`;
 
@@ -284,8 +296,8 @@ export default function PreciosPage() {
           </div>
 
           <div role="cell" className="num" style={{ textAlign: "right" }}>
-            {formatMoneda(item.costoActual)}
-            {item.variacionCosto != null && Math.abs(item.variacionCosto) >= 0.05 && (
+            {incompleto ? "—" : formatMoneda(item.costoActual)}
+            {!incompleto && item.variacionCosto != null && Math.abs(item.variacionCosto) >= 0.05 && (
               <p
                 style={{
                   margin: "2px 0 0",
@@ -300,7 +312,9 @@ export default function PreciosPage() {
             )}
           </div>
 
-          <span role="cell" className="num" style={{ textAlign: "right" }}>{formatMoneda(precioVigente)}</span>
+          <span role="cell" className="num" style={{ textAlign: "right" }}>
+            {formatMoneda(precioVigente > 0 ? precioVigente : incompleto ? null : precioVigente)}
+          </span>
 
           <span
             role="cell"
@@ -311,7 +325,7 @@ export default function PreciosPage() {
               color: revisar ? "var(--color-accent-dark)" : "var(--color-text-secondary)",
             }}
           >
-            {formatMoneda(item.precioSugerido)}
+            {incompleto ? "—" : formatMoneda(item.precioSugerido)}
           </span>
 
           <span
@@ -323,7 +337,7 @@ export default function PreciosPage() {
               color: revisar && item.variacionPrecio > 0 ? "var(--color-warning-text)" : "var(--color-text-secondary)",
             }}
           >
-            {aplicado ? "0%" : formatPct(item.variacionPrecio)}
+            {incompleto ? "—" : aplicado ? "0%" : formatPct(item.variacionPrecio)}
           </span>
 
           <span role="cell" className="num" style={{ textAlign: "right" }}>
@@ -339,7 +353,9 @@ export default function PreciosPage() {
           </span>
 
           <div role="cell" style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 8 }}>
-            {revisar ? (
+            {incompleto ? (
+              <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>sin costo</span>
+            ) : revisar ? (
               <>
                 <Button
                   id={`btn-porque-${item.productoID}`}
@@ -420,6 +436,9 @@ export default function PreciosPage() {
                   {formatActualizado(resultado.fechaGeneracion)}
                 </span>
               )}
+              <Button id="btn-agregar-producto" icon="add" onClick={() => setModalProducto(true)}>
+                Agregar producto
+              </Button>
               <Button
                 id="btn-recalcular"
                 variant="primary"
@@ -495,7 +514,7 @@ export default function PreciosPage() {
         )}
 
         {/* ── Todo al día ──────────────────────────────────────────────────── */}
-        {hayResultados && aRevisar.length === 0 && (
+        {haySugerencias && aRevisar.length === 0 && (
           <div style={{ marginBottom: 16 }}>
             <Alert id="precios-al-dia" tone="success">
               {resultado?.degradado
@@ -601,6 +620,17 @@ export default function PreciosPage() {
                         {visiblesEstables.map((item, i) => fila(item, i === 0))}
                       </>
                     )}
+                    {visiblesSinCosto.length > 0 && (
+                      <>
+                        <div style={{ ...groupHeader, color: "var(--color-text-secondary)" }}>
+                          <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <Icon name="info" size={14} />
+                            Sin costo ({visiblesSinCosto.length}): se muestra el precio actual; falta receta o compras para sugerir
+                          </span>
+                        </div>
+                        {visiblesSinCosto.map((item, i) => fila(item, i === 0))}
+                      </>
+                    )}
                   </>
                 )}
               </div>
@@ -613,28 +643,13 @@ export default function PreciosPage() {
           <section className="card">
             <div className="empty-state">
               <p>
-                <strong>Todavía no hay sugerencias.</strong> Calculalas con la IA a partir de tus costos actuales.
+                <strong>Todavía no hay productos en el listado.</strong> Agregá uno o calculá sugerencias con la IA.
               </p>
               <Button variant="primary" size="sm" icon="refresh" disabled={recalculando} onClick={() => void recalcular()}>
                 recalcular con IA
               </Button>
             </div>
           </section>
-        )}
-
-        {/* ── Productos sin costo ──────────────────────────────────────────── */}
-        {!loading && productosSinCosto.length > 0 && (
-          <div style={{ marginTop: 16 }}>
-            <Alert id="precios-sin-costo" tone="warning">
-              <strong>
-                {productosSinCosto.length === 1
-                  ? "1 producto quedó sin precio sugerido"
-                  : `${productosSinCosto.length} productos quedaron sin precio sugerido`}
-              </strong>
-              : {productosSinCosto.map((p) => nombreDesdeId(p.productoID)).join(", ")}. Cargá la receta de{" "}
-              {productosSinCosto.length === 1 ? "este producto" : "estos productos"} para que podamos calcular su costo.
-            </Alert>
-          </div>
         )}
       </div>
 
@@ -712,6 +727,24 @@ export default function PreciosPage() {
           deshacerlo durante unos segundos.
         </p>
       </ConfirmDialog>
+
+      <FormularioProducto
+        open={modalProducto}
+        onClose={() => setModalProducto(false)}
+        onGuardado={(producto) => {
+          setCatalogo((prev) => {
+            const resto = prev.filter((p) => p.productoID !== producto.productoID);
+            return [...resto, producto];
+          });
+          toast({
+            message: (
+              <>
+                Producto guardado: {producto.nombre} ({producto.productoID})
+              </>
+            ),
+          });
+        }}
+      />
     </AppLayout>
   );
 }
